@@ -34,6 +34,23 @@ use crate::sdu_codec::SDU;
 use crate::tlv_cmdu_codec::{TLV, TLVTrait};
 use crate::topology_manager::*;
 use pnet::datalink::MacAddr;
+use std::net::Ipv6Addr;
+
+fn extract_artifact_server_address(tlvs: &[TLV]) -> Option<Ipv6Addr> {
+    let mut address = None;
+    for info in VendorSpecificInfo::find_all(tlvs) {
+        if info.oui != COMCAST_OUI {
+            continue;
+        }
+        if info.vendor_data.info_type == VendorSpecificInfoType::ArtifactService
+            && info.vendor_data.role == VendorSpecificInfoRole::Server
+            && let Some(ipv6) = Ipv6::find(tlvs)
+        {
+            address = Some(ipv6.link_local_ipv6_address);
+        }
+    }
+    address
+}
 
 ///the handler has to take care of the reassembly
 pub struct CMDUHandler {
@@ -458,18 +475,7 @@ impl CMDUHandler {
             }
         }
 
-        let mut artifact_server_address = None;
-        for info in VendorSpecificInfo::find_all(tlvs) {
-            if info.oui != COMCAST_OUI {
-                continue;
-            }
-            if info.vendor_data.info_type == VendorSpecificInfoType::ArtifactService
-                && info.vendor_data.role == VendorSpecificInfoRole::Server
-                && let Some(address) = Ipv6::find(tlvs)
-            {
-                artifact_server_address = Some(address.link_local_ipv6_address);
-            }
-        }
+        let artifact_server_address = extract_artifact_server_address(tlvs);
 
         let topology_db = TopologyDatabase::get_instance(self.local_al_mac, &self.interface_name);
         let Some(node) = topology_db.find_device_by_port(source_mac).await.clone() else {
@@ -1223,6 +1229,81 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn artifact_vsi_tlv(role: VendorSpecificInfoRole) -> TLV {
+        TLV::from(VendorSpecificInfo {
+            oui: COMCAST_OUI,
+            vendor_data: VendorSpecificInfoData {
+                version: 0,
+                info_type: VendorSpecificInfoType::ArtifactService,
+                role,
+            },
+        })
+    }
+
+    fn ipv6_tlv(address: Ipv6Addr) -> TLV {
+        TLV::from(Ipv6 {
+            al_mac_address: MacAddr::new(0x02, 0x00, 0x00, 0x00, 0x00, 0x01),
+            link_local_ipv6_address: address,
+            additional_ipv6_addresses: vec![],
+        })
+    }
+
+    #[test]
+    fn test_extract_artifact_server_address_server_with_ipv6() {
+        let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x42, 0xc0ff, 0xfea8, 0x6402);
+        let tlvs = vec![
+            artifact_vsi_tlv(VendorSpecificInfoRole::Server),
+            ipv6_tlv(address),
+            TLV::from(EndOfMessage),
+        ];
+        assert_eq!(extract_artifact_server_address(&tlvs), Some(address));
+    }
+
+    #[test]
+    fn test_extract_artifact_server_address_client_role_returns_none() {
+        let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x42, 0xc0ff, 0xfea8, 0x6402);
+        let tlvs = vec![
+            artifact_vsi_tlv(VendorSpecificInfoRole::Client),
+            ipv6_tlv(address),
+            TLV::from(EndOfMessage),
+        ];
+        assert_eq!(extract_artifact_server_address(&tlvs), None);
+    }
+
+    #[test]
+    fn test_extract_artifact_server_address_server_without_ipv6_returns_none() {
+        let tlvs = vec![
+            artifact_vsi_tlv(VendorSpecificInfoRole::Server),
+            TLV::from(EndOfMessage),
+        ];
+        assert_eq!(extract_artifact_server_address(&tlvs), None);
+    }
+
+    #[test]
+    fn test_extract_artifact_server_address_no_vsi_returns_none() {
+        let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x42, 0xc0ff, 0xfea8, 0x6402);
+        let tlvs = vec![ipv6_tlv(address), TLV::from(EndOfMessage)];
+        assert_eq!(extract_artifact_server_address(&tlvs), None);
+    }
+
+    #[test]
+    fn test_extract_artifact_server_address_foreign_oui_returns_none() {
+        let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x42, 0xc0ff, 0xfea8, 0x6402);
+        let tlvs = vec![
+            TLV::from(VendorSpecificInfo {
+                oui: [0x00, 0x11, 0x22],
+                vendor_data: VendorSpecificInfoData {
+                    version: 0,
+                    info_type: VendorSpecificInfoType::ArtifactService,
+                    role: VendorSpecificInfoRole::Server,
+                },
+            }),
+            ipv6_tlv(address),
+            TLV::from(EndOfMessage),
+        ];
+        assert_eq!(extract_artifact_server_address(&tlvs), None);
     }
 
     #[tokio::test]

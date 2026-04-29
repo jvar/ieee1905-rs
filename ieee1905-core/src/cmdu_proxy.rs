@@ -817,6 +817,7 @@ async fn enqueue_fragmented_cmdu(
 mod tests {
     use super::*;
     use crate::topology_manager::{Ieee1905DeviceData, Ieee1905LocalInterface};
+    use std::net::Ipv6Addr;
 
     #[tokio::test]
     async fn test_inject_topology_response_tlvs_failure() {
@@ -856,7 +857,8 @@ mod tests {
         let db = TopologyDatabase::new(MacAddr::broadcast(), "if_name".to_string());
         let response = inject_topology_response_tlvs(&mut vec, &db).await;
         assert!(response.is_ok());
-        assert_eq!(vec.len(), 2);
+        // DeviceInformation + ArtifactService client VSI + EndOfMessage.
+        assert_eq!(vec.len(), 3);
     }
 
     #[tokio::test]
@@ -935,5 +937,59 @@ mod tests {
             panic!();
         };
         assert_eq!(last.tlv_type, EndOfMessage::TYPE.to_u8());
+    }
+
+    fn artifact_vsi(tlvs: &[TLV]) -> Option<VendorSpecificInfo> {
+        VendorSpecificInfo::find_all(tlvs).find(|info| {
+            info.oui == COMCAST_OUI
+                && info.vendor_data.info_type == VendorSpecificInfoType::ArtifactService
+        })
+    }
+
+    #[tokio::test]
+    async fn test_inject_topology_response_tlvs_artifact_server_role() {
+        let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x42, 0xc0ff, 0xfea8, 0x6402);
+
+        let db = TopologyDatabase::new(MacAddr::broadcast(), "if_name".to_string());
+        db.set_artifact_server_address(Some(address));
+
+        let mut vec = vec![TLV::from(EndOfMessage)];
+        inject_topology_response_tlvs(&mut vec, &db).await.unwrap();
+
+        let Some(vsi) = artifact_vsi(&vec) else {
+            panic!("expected ArtifactService VendorSpecificInfo TLV");
+        };
+        assert_eq!(vsi.vendor_data.role, VendorSpecificInfoRole::Server);
+
+        let Some(ipv6) = Ipv6::find(&vec) else {
+            panic!("expected Ipv6 TLV alongside ArtifactService server VSI");
+        };
+        assert_eq!(ipv6.link_local_ipv6_address, address);
+        assert_eq!(ipv6.al_mac_address, db.al_mac_address);
+        assert!(ipv6.additional_ipv6_addresses.is_empty());
+
+        assert_eq!(
+            vec.last().map(|t| t.tlv_type),
+            Some(EndOfMessage::TYPE.to_u8()),
+        );
+    }
+
+    #[tokio::test]
+    async fn test_inject_topology_response_tlvs_artifact_client_role() {
+        let db = TopologyDatabase::new(MacAddr::broadcast(), "if_name".to_string());
+
+        let mut vec = vec![TLV::from(EndOfMessage)];
+        inject_topology_response_tlvs(&mut vec, &db).await.unwrap();
+
+        let Some(vsi) = artifact_vsi(&vec) else {
+            panic!("expected ArtifactService VendorSpecificInfo TLV");
+        };
+        assert_eq!(vsi.vendor_data.role, VendorSpecificInfoRole::Client);
+
+        assert!(Ipv6::find(&vec).is_none());
+        assert_eq!(
+            vec.last().map(|t| t.tlv_type),
+            Some(EndOfMessage::TYPE.to_u8()),
+        );
     }
 }
